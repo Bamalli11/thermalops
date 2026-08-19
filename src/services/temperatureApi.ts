@@ -590,128 +590,344 @@ function boxAoi(lat: number, lon: number): PolygonAoi {
   ]
 }
 
-/**
- * "Standard" zone template for a newly created location: one equipment zone
- * plus three outdoor zones, seeded with baseline temp/humidity typical of the
- * chosen climate — the same shape (and roughly the same numeric ranges) as
- * the hand-authored seed facilities above. v1 of the Add Facility/location
- * form doesn't offer per-zone customization.
- */
-interface ZoneTemplateEntry {
-  slug: string
-  name: string
-  kind: ZoneKind
-  dLat: number
-  dLon: number
+/** How many zones of each kind a location has (or should have) — the field
+ *  set the "Zone Template" section of Add Facility/Add location/Edit
+ *  location all collect (see `FacilityFormModal`'s `ZoneCountFields`). */
+export interface ZoneCounts {
+  equipment: number
+  outdoor: number
+  office: number
+}
+
+/** Matches the old, no-longer-editable "Standard" template exactly, so a
+ *  freshly opened Add Facility/location form (which now defaults to this)
+ *  behaves identically to before the fields were editable. */
+export const DEFAULT_ZONE_COUNTS: ZoneCounts = { equipment: 1, outdoor: 3, office: 0 }
+/** Per-kind cap on the zone-count form fields — generous enough for a real
+ *  site, small enough that the generated zone set (and the map rendering it)
+ *  stays legible. */
+export const MAX_ZONE_COUNT_PER_KIND = 8
+/** A location can never end up with zero zones total, across every kind
+ *  combined — enforced by the form (see `FacilityFormModal`) and, as a
+ *  backstop, by `updateLocation` below. */
+export const MIN_TOTAL_ZONES = 1
+
+interface ZoneBaseline {
   baseTempC: number
   baseHumidity: number
 }
 
-/** Small offsets inside the ~1km AOI box, spreading zones across the site the
- *  same way the seed facilities' hand-placed zones do — shared by both
- *  climate baselines below. */
-const TEMPLATE_OFFSETS = [
-  { dLat: 0.0015, dLon: -0.0006 },
-  { dLat: -0.0016, dLon: -0.0016 },
-  { dLat: 0.002, dLon: 0.0014 },
-  { dLat: -0.0006, dLon: 0.0026 },
-] as const
-
-const TEMPLATE_BASELINES: Record<ClimateProfileKind, ZoneTemplateEntry[]> = {
-  humid: [
-    { slug: 'equip', name: 'Equipment Room', kind: 'equipment', ...TEMPLATE_OFFSETS[0], baseTempC: 37.5, baseHumidity: 50 },
-    { slug: 'outdoor-1', name: 'Outdoor Zone 1', kind: 'outdoor', ...TEMPLATE_OFFSETS[1], baseTempC: 34.5, baseHumidity: 62 },
-    { slug: 'outdoor-2', name: 'Outdoor Zone 2', kind: 'outdoor', ...TEMPLATE_OFFSETS[2], baseTempC: 33.8, baseHumidity: 58 },
-    { slug: 'outdoor-3', name: 'Outdoor Zone 3', kind: 'outdoor', ...TEMPLATE_OFFSETS[3], baseTempC: 35.0, baseHumidity: 55 },
-  ],
-  dry: [
-    { slug: 'equip', name: 'Equipment Room', kind: 'equipment', ...TEMPLATE_OFFSETS[0], baseTempC: 39.2, baseHumidity: 17 },
-    { slug: 'outdoor-1', name: 'Outdoor Zone 1', kind: 'outdoor', ...TEMPLATE_OFFSETS[1], baseTempC: 41.8, baseHumidity: 24 },
-    { slug: 'outdoor-2', name: 'Outdoor Zone 2', kind: 'outdoor', ...TEMPLATE_OFFSETS[2], baseTempC: 38.0, baseHumidity: 19 },
-    { slug: 'outdoor-3', name: 'Outdoor Zone 3', kind: 'outdoor', ...TEMPLATE_OFFSETS[3], baseTempC: 34.2, baseHumidity: 15 },
-  ],
+/**
+ * Per-kind, per-climate seed values a freshly-generated zone starts from —
+ * the same numbers the old fixed "1 equipment + 3 outdoor" template always
+ * used, now keyed by kind (with an `office` baseline added, modeled on
+ * Ocotillo's hand-authored Admin Office zone: climate-controlled, so a much
+ * narrower/cooler baseline than either outdoor entry in the same climate).
+ * A kind that gets more than one zone cycles round-robin through its
+ * baseline list (`baselines[i % baselines.length]`) — exactly how the old
+ * template already varied its fixed three outdoor zones, just generalized
+ * past a fixed count of 3.
+ */
+const KIND_BASELINES: Record<ClimateProfileKind, Record<ZoneKind, ZoneBaseline[]>> = {
+  dry: {
+    equipment: [{ baseTempC: 39.2, baseHumidity: 17 }],
+    outdoor: [
+      { baseTempC: 41.8, baseHumidity: 24 },
+      { baseTempC: 38.0, baseHumidity: 19 },
+      { baseTempC: 34.2, baseHumidity: 15 },
+    ],
+    office: [{ baseTempC: 25.5, baseHumidity: 42 }],
+  },
+  humid: {
+    equipment: [{ baseTempC: 37.5, baseHumidity: 50 }],
+    outdoor: [
+      { baseTempC: 34.5, baseHumidity: 62 },
+      { baseTempC: 33.8, baseHumidity: 58 },
+      { baseTempC: 35.0, baseHumidity: 55 },
+    ],
+    office: [{ baseTempC: 26.5, baseHumidity: 55 }],
+  },
 }
 
 /**
- * "Standard" zone template for a newly created location: one equipment zone
- * plus three outdoor zones, seeded with baseline temp/humidity typical of the
- * chosen climate — the same shape (and roughly the same numeric ranges) as
- * the hand-authored seed facilities above. v1 of the Add Facility/location
- * form doesn't offer per-zone customization.
+ * Golden-angle spiral packing — the standard "sunflower seed" way to spread N
+ * points evenly inside a disc with no overlap, for any N. Replaces the old
+ * fixed 4-slot offset table now that a location's zone count is no longer
+ * fixed at 1+3: this generalizes to any per-kind count without needing a
+ * hand-placed offset for every possible total. Radius grows with
+ * sqrt(index/count) (equal-*area* rings, not equal-radius rings, which would
+ * crowd the centre) and stays comfortably inside the ~1km AOI box `boxAoi`
+ * draws (half-width 0.005°), so every generated zone lands inside its own
+ * location's polygon.
  */
-function standardZoneTemplate(
+const GOLDEN_ANGLE_RAD = Math.PI * (3 - Math.sqrt(5))
+const SPIRAL_MAX_RADIUS_DEG = 0.0032
+
+function spiralOffset(index: number, count: number): { dLat: number; dLon: number } {
+  if (count <= 1) return { dLat: 0.0004, dLon: -0.0003 } // a lone zone still sits just off-centre
+  const radius = SPIRAL_MAX_RADIUS_DEG * Math.sqrt((index + 0.5) / count)
+  const angle = index * GOLDEN_ANGLE_RAD
+  return { dLat: radius * Math.sin(angle), dLon: radius * Math.cos(angle) }
+}
+
+function kindBaseName(kind: ZoneKind): string {
+  return kind === 'equipment' ? 'Equipment Room' : kind === 'office' ? 'Admin Office' : 'Outdoor Zone'
+}
+
+/**
+ * Parses the sequential position of a zone within its kind-group at one
+ * location, from its current name: a trailing digit for outdoor zones
+ * ("Outdoor Zone 3" → 3), a trailing capital letter for equipment/office
+ * zones ("Equipment Room B" → 2, "…A" → 1), or 0 for a bare name with no
+ * suffix at all ("Admin Office") — the "solo" form every kind-group starts in
+ * before it ever needs a suffix. Used both to find the next free slot when
+ * growing a kind's zone count (max + 1) and to find which zones are removed
+ * first when shrinking it (highest first) — see `growZonesOfKind` /
+ * `updateLocation`. Deliberately permissive: it parses hand-authored seed
+ * names (e.g. Ocotillo's "Server Room A") exactly the same way as
+ * generator-produced ones, since editing has to work identically on both
+ * (Part 3's "no special-casing the seed facilities" requirement).
+ */
+function parseSequenceKey(kind: ZoneKind, name: string): number {
+  if (kind === 'outdoor') {
+    const m = /(\d+)\s*$/.exec(name)
+    return m ? parseInt(m[1], 10) : 0
+  }
+  const m = /\s([A-Z])$/.exec(name)
+  return m ? m[1].charCodeAt(0) - 64 : 0
+}
+
+/** The un-suffixed name a kind-group's zones share — "Admin Office" from
+ *  "Admin Office B", "Yard Zone" from "Yard Zone 2". Falls back to the
+ *  generic per-kind label if a name has nothing to strip (only possible for
+ *  the representative zone of a still-empty kind-group, which never reaches
+ *  here — see `growZonesOfKind`). */
+function stripSequenceSuffix(kind: ZoneKind, name: string): string {
+  const stripped = kind === 'outdoor' ? name.replace(/\s*\d+\s*$/, '') : name.replace(/\s+[A-Z]$/, '')
+  return stripped.trim() || kindBaseName(kind)
+}
+
+/**
+ * Display name for the `n`-th (1-based) zone of `kind` in a group whose
+ * current size is `total`: a lone zone (`total === 1`) gets the bare kind
+ * name; more than one gets every zone lettered from A. Outdoor zones are
+ * always numbered regardless of `total`, matching the original seed
+ * facilities' convention (their outdoor zones are always "… N", never bare).
+ */
+function sequentialZoneName(kind: ZoneKind, base: string, n: number, total: number): string {
+  if (kind === 'outdoor') return `${base} ${n}`
+  if (total === 1) return base
+  return `${base} ${String.fromCharCode(64 + n)}`
+}
+
+/** Id slug for the `n`-th (1-based) zone of `kind` in a group of size `total`
+ *  — same bare-vs-lettered/numbered shape as `sequentialZoneName`, just for
+ *  the id half of a zone rather than its display name. */
+function zoneSlug(kind: ZoneKind, n: number, total: number): string {
+  if (kind === 'outdoor') return `outdoor-${n}`
+  const kindSlug = kind === 'equipment' ? 'equip' : 'office'
+  return total === 1 ? kindSlug : `${kindSlug}-${String.fromCharCode(96 + n)}`
+}
+
+const ZONE_KINDS: readonly ZoneKind[] = ['equipment', 'outdoor', 'office']
+
+/**
+ * Fresh zone set for a brand-new location (or a brand-new kind being added to
+ * an existing one — see `growZonesOfKind`'s `isNewKind` branch): one group per
+ * kind, positioned via `spiralOffset` across the location's full zone count
+ * and named/seeded via `sequentialZoneName`/`KIND_BASELINES`. Generalizes the
+ * old fixed "1 equipment + 3 outdoor" template to any per-kind count.
+ */
+function buildZoneTemplate(
   idPrefix: string,
   lat: number,
   lon: number,
   climate: ClimateProfileKind,
+  counts: ZoneCounts,
 ): ZoneSeed[] {
-  return TEMPLATE_BASELINES[climate].map((entry) => ({
-    zone_id: `zn-${idPrefix}-${entry.slug}`,
-    name: entry.name,
-    kind: entry.kind,
-    lat: lat + entry.dLat,
-    lon: lon + entry.dLon,
-    baseTempC: entry.baseTempC,
-    baseHumidity: entry.baseHumidity,
-  }))
+  const grandTotal = ZONE_KINDS.reduce((sum, k) => sum + counts[k], 0)
+  const zones: ZoneSeed[] = []
+  let globalIndex = 0
+  for (const kind of ZONE_KINDS) {
+    const n = counts[kind]
+    const baselines = KIND_BASELINES[climate][kind]
+    const base = kindBaseName(kind)
+    for (let i = 1; i <= n; i += 1) {
+      const { dLat, dLon } = spiralOffset(globalIndex, grandTotal)
+      const baseline = baselines[(i - 1) % baselines.length]
+      zones.push({
+        zone_id: `zn-${idPrefix}-${zoneSlug(kind, i, n)}`,
+        name: sequentialZoneName(kind, base, i, n),
+        kind,
+        lat: lat + dLat,
+        lon: lon + dLon,
+        baseTempC: baseline.baseTempC,
+        baseHumidity: baseline.baseHumidity,
+      })
+      globalIndex += 1
+    }
+  }
+  return zones
+}
+
+/**
+ * Generates the zones needed to grow one kind's count at an existing location
+ * from `existingOfKind.length` up to `desired` — continuing that kind's
+ * naming sequence rather than restarting it (see `parseSequenceKey`/
+ * `stripSequenceSuffix`). Existing zones are never touched or renamed, which
+ * is why a kind growing from a single bare zone ("Admin Office") can end up
+ * with a mixed bare-then-lettered set ("Admin Office", "Admin Office A") —
+ * intentional, see `updateLocation`'s doc comment. `spiralStart` continues the
+ * same golden-angle spiral `buildZoneTemplate` uses, picking up from wherever
+ * the location's existing zones left off.
+ */
+function growZonesOfKind(
+  kind: ZoneKind,
+  existingOfKind: ZoneSeed[],
+  desired: number,
+  climate: ClimateProfileKind,
+  idPrefix: string,
+  lat: number,
+  lon: number,
+  usedZoneIds: Set<string>,
+  spiralStart: number,
+): ZoneSeed[] {
+  const addCount = desired - existingOfKind.length
+  if (addCount <= 0) return []
+
+  const baselines = KIND_BASELINES[climate][kind]
+  const spiralTotal = spiralStart + addCount
+  const isNewKind = existingOfKind.length === 0
+  // A kind with no zones yet at this location is seeded exactly like a fresh
+  // location's zones of that kind would be (bare if it's the only one added,
+  // lettered from A otherwise, sized against just this batch). A kind that
+  // already has zones always gets a letter — the existing zone(s) already
+  // claimed whatever bare/lettered identity they have, so anything joining
+  // them needs its own distinct suffix (see `sequentialZoneName`'s
+  // `total === 1` bare case, deliberately never hit on this branch).
+  const base = isNewKind ? kindBaseName(kind) : stripSequenceSuffix(kind, existingOfKind[0].name)
+  let maxKey = existingOfKind.reduce((m, z) => Math.max(m, parseSequenceKey(kind, z.name)), 0)
+
+  const added: ZoneSeed[] = []
+  for (let i = 0; i < addCount; i += 1) {
+    maxKey += 1
+    const nameTotal = isNewKind ? addCount : Math.max(2, maxKey)
+    const { dLat, dLon } = spiralOffset(spiralStart + i, spiralTotal)
+    const baseline = baselines[(existingOfKind.length + i) % baselines.length]
+    const zoneId = uniqueId(`zn-${idPrefix}-${zoneSlug(kind, maxKey, nameTotal)}`, usedZoneIds)
+    usedZoneIds.add(zoneId)
+    added.push({
+      zone_id: zoneId,
+      name: sequentialZoneName(kind, base, maxKey, nameTotal),
+      kind,
+      lat: lat + dLat,
+      lon: lon + dLon,
+      baseTempC: baseline.baseTempC,
+      baseHumidity: baseline.baseHumidity,
+    })
+  }
+  return added
 }
 
 function allZoneIds(facilities: Facility[]): Set<string> {
   return new Set(facilities.flatMap((f) => f.locations.flatMap((l) => l.zones.map((z) => z.zone_id))))
 }
 
-/** Fields the "Add location" form collects. */
+/** Fields the "Add location"/"Edit location" forms collect. */
 export interface NewLocationInput {
   name: string
   locality: string
   lat: number
   lon: number
   climateProfile: ClimateProfileKind
-}
-
-/** Fields the "Add Facility" form collects — a new facility's first location
- *  plus the facility/company name that owns it. */
-export interface NewFacilityInput extends NewLocationInput {
-  facilityName: string
+  zoneCounts: ZoneCounts
 }
 
 /**
- * Builds a brand-new facility with one location, from the "Add Facility"
- * form. Ids are checked against `existingFacilities` so they can never
- * collide with a seed facility or anything added earlier this session — zone
- * ids especially matter, since the mock generator's random-walk state below
- * is keyed globally by zone id. Purely a client-side data constructor; the
- * caller (`App.tsx`) puts the result into state and calls
- * `syncFacilityRegistry`.
+ * Fields the "Add Facility" form collects: the facility/company name plus one
+ * or more locations under it (Part 2 — a facility can now be created with
+ * several locations in one submission, not just its first). Deliberately not
+ * a `NewLocationInput` subtype any more — a facility's locations are a list,
+ * each with its own independent field set.
  */
-export function createFacility(input: NewFacilityInput, existingFacilities: Facility[]): Facility {
-  const facilityId = uniqueId(slugify(input.facilityName), new Set(existingFacilities.map((f) => f.facilityId)))
-  const locationId = 'main'
-  const zones = standardZoneTemplate(`${facilityId}-${locationId}`, input.lat, input.lon, input.climateProfile).map(
-    (z) => ({ ...z, zone_id: uniqueId(z.zone_id, allZoneIds(existingFacilities)) }),
-  )
+export interface NewFacilityInput {
+  facilityName: string
+  /** At least one — enforced by the form, same as every other "can't be
+   *  empty" invariant in this module. */
+  locations: NewLocationInput[]
+}
 
+/** How many zones of each kind a location currently has — how the Edit
+ *  Location form's zone-count fields are pre-filled (see `toLocationInput`). */
+export function zoneCountsForLocation(location: FacilityLocation): ZoneCounts {
+  const counts: ZoneCounts = { equipment: 0, outdoor: 0, office: 0 }
+  for (const z of location.zones) counts[z.kind] += 1
+  return counts
+}
+
+/** Round-trips an existing location back into the same shape the Add
+ *  Facility/Add location form collects — how the Edit Location form
+ *  pre-fills itself from the location being edited. */
+export function toLocationInput(location: FacilityLocation): NewLocationInput {
   return {
-    facilityId,
-    name: input.facilityName,
-    locations: [
-      {
-        locationId,
-        name: input.name,
-        locality: input.locality,
-        lat: input.lat,
-        lon: input.lon,
-        aoi: boxAoi(input.lat, input.lon),
-        climateProfile: input.climateProfile,
-        zones,
-      },
-    ],
+    name: location.name,
+    locality: location.locality,
+    lat: location.lat,
+    lon: location.lon,
+    climateProfile: location.climateProfile,
+    zoneCounts: zoneCountsForLocation(location),
   }
 }
 
 /**
- * Builds a new location under an existing facility, from the "Add location"
- * form. Same id-uniqueness guarantee as `createFacility`.
+ * Builds a brand-new facility with one or more locations, from the "Add
+ * Facility" form. Ids are checked against `existingFacilities` (and against
+ * each other, within this same call) so they can never collide with a seed
+ * facility, anything added earlier this session, or a sibling location being
+ * created in this same submission — zone ids especially matter, since the
+ * mock generator's random-walk state below is keyed globally by zone id.
+ * Purely a client-side data constructor; the caller (`App.tsx`) puts the
+ * result into state and calls `syncFacilityRegistry`.
+ */
+export function createFacility(input: NewFacilityInput, existingFacilities: Facility[]): Facility {
+  const facilityId = uniqueId(slugify(input.facilityName), new Set(existingFacilities.map((f) => f.facilityId)))
+  const usedZoneIds = allZoneIds(existingFacilities)
+  const usedLocationIds = new Set<string>()
+
+  const locations: FacilityLocation[] = input.locations.map((locInput) => {
+    const locationId = uniqueId(slugify(locInput.name), usedLocationIds)
+    usedLocationIds.add(locationId)
+    const zones = buildZoneTemplate(
+      `${facilityId}-${locationId}`,
+      locInput.lat,
+      locInput.lon,
+      locInput.climateProfile,
+      locInput.zoneCounts,
+    ).map((z) => {
+      const zoneId = uniqueId(z.zone_id, usedZoneIds)
+      usedZoneIds.add(zoneId)
+      return { ...z, zone_id: zoneId }
+    })
+    return {
+      locationId,
+      name: locInput.name,
+      locality: locInput.locality,
+      lat: locInput.lat,
+      lon: locInput.lon,
+      aoi: boxAoi(locInput.lat, locInput.lon),
+      climateProfile: locInput.climateProfile,
+      zones,
+    }
+  })
+
+  return { facilityId, name: input.facilityName, locations }
+}
+
+/**
+ * Builds a new location under an existing facility, from the standalone "Add
+ * location" flow (adding a site to a facility that already exists — separate
+ * from Part 2's multi-location *creation*, which stays available alongside
+ * this). Same id-uniqueness guarantee as `createFacility`.
  */
 export function createLocation(
   facility: Facility,
@@ -719,11 +935,12 @@ export function createLocation(
   existingFacilities: Facility[],
 ): FacilityLocation {
   const locationId = uniqueId(slugify(input.name), new Set(facility.locations.map((l) => l.locationId)))
-  const zones = standardZoneTemplate(
+  const zones = buildZoneTemplate(
     `${facility.facilityId}-${locationId}`,
     input.lat,
     input.lon,
     input.climateProfile,
+    input.zoneCounts,
   ).map((z) => ({ ...z, zone_id: uniqueId(z.zone_id, allZoneIds(existingFacilities)) }))
 
   return {
@@ -735,6 +952,95 @@ export function createLocation(
     aoi: boxAoi(input.lat, input.lon),
     climateProfile: input.climateProfile,
     zones,
+  }
+}
+
+/**
+ * Applies an edit to an existing location (Part 3) — same field set as
+ * `createLocation`, but updates in place (same `locationId`) instead of
+ * creating a new one, and reconciles the zone list against the new zone
+ * counts rather than replacing it wholesale:
+ *  - A kind whose count increases gets new zones *appended*, continuing that
+ *    kind's existing naming sequence at this location (`growZonesOfKind`) —
+ *    an existing zone is never renamed or moved.
+ *  - A kind whose count decreases loses zones from the end of its sequence
+ *    first (highest letter/number — see `parseSequenceKey`), never an
+ *    arbitrary one.
+ *  - A kind newly introduced at this location (0 → N) is seeded exactly like
+ *    a fresh location's zones of that kind would be.
+ *
+ * Returns the removed zone ids alongside the updated location so the caller
+ * can prune any now-dangling action-log entries for them (see
+ * `useActionLog.pruneZones`) — this module has no concept of the action log
+ * itself, session-only UI state that it is.
+ *
+ * Throws if the resulting zone count would be zero — the same "at least one
+ * zone" floor the form enforces (via `MIN_TOTAL_ZONES`), kept here too as a
+ * backstop against a caller bypassing that validation.
+ */
+export function updateLocation(
+  facility: Facility,
+  location: FacilityLocation,
+  input: NewLocationInput,
+  existingFacilities: Facility[],
+): { location: FacilityLocation; removedZoneIds: string[] } {
+  const finalTotal = ZONE_KINDS.reduce((sum, k) => sum + input.zoneCounts[k], 0)
+  if (finalTotal < MIN_TOTAL_ZONES) {
+    throw new Error('A location must keep at least one zone.')
+  }
+
+  const idPrefix = `${facility.facilityId}-${location.locationId}`
+  // Already contains this location's own current zone ids — harmless, since
+  // those ids stay exactly as they are; only genuinely new ids get uniqued
+  // against this set.
+  const usedZoneIds = allZoneIds(existingFacilities)
+
+  const removedZoneIds: string[] = []
+  const finalZones: ZoneSeed[] = []
+  let spiralCursor = location.zones.length // new zones continue the spiral past whatever already exists
+
+  for (const kind of ZONE_KINDS) {
+    const existingOfKind = location.zones.filter((z) => z.kind === kind)
+    const desired = input.zoneCounts[kind]
+
+    if (desired >= existingOfKind.length) {
+      finalZones.push(...existingOfKind)
+      const grown = growZonesOfKind(
+        kind,
+        existingOfKind,
+        desired,
+        input.climateProfile,
+        idPrefix,
+        input.lat,
+        input.lon,
+        usedZoneIds,
+        spiralCursor,
+      )
+      finalZones.push(...grown)
+      spiralCursor += grown.length
+    } else {
+      // Shrinking: highest-keyed zones (see `parseSequenceKey`) go first.
+      const removeCount = existingOfKind.length - desired
+      const sorted = [...existingOfKind].sort(
+        (a, b) => parseSequenceKey(kind, b.name) - parseSequenceKey(kind, a.name),
+      )
+      removedZoneIds.push(...sorted.slice(0, removeCount).map((z) => z.zone_id))
+      finalZones.push(...sorted.slice(removeCount))
+    }
+  }
+
+  return {
+    location: {
+      locationId: location.locationId,
+      name: input.name,
+      locality: input.locality,
+      lat: input.lat,
+      lon: input.lon,
+      aoi: boxAoi(input.lat, input.lon),
+      climateProfile: input.climateProfile,
+      zones: finalZones,
+    },
+    removedZoneIds,
   }
 }
 

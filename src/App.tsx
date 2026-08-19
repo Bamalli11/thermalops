@@ -9,7 +9,10 @@ import {
   getFacility,
   getFacilityLocation,
   syncFacilityRegistry,
+  toLocationInput,
+  updateLocation,
   type Facility,
+  type FacilityLocation,
   type NewFacilityInput,
   type NewLocationInput,
 } from './services/temperatureApi'
@@ -30,6 +33,7 @@ import { ResilienceScoreCard } from './components/ResilienceScoreCard'
 import { ResilienceCertificatePrintView } from './components/ResilienceCertificatePrintView'
 import { computeFacilityResilienceScore } from './lib/resilienceScore'
 import { FacilityFormModal } from './components/FacilityFormModal'
+import { EditFacilityNameModal } from './components/EditFacilityNameModal'
 
 export default function App() {
   // The live, possibly-user-extended facilities list. `FACILITIES` (imported)
@@ -44,7 +48,17 @@ export default function App() {
   const [view, setView] = useState<DashboardView>('facility')
   const [facilityId, setFacilityId] = useState(FACILITIES[0].facilityId)
   const [locationId, setLocationId] = useState(FACILITIES[0].locations[0].locationId)
-  const [formMode, setFormMode] = useState<'facility' | 'location' | null>(null)
+  // Which of the five facility/location forms is open, if any — a
+  // discriminated union rather than a bare mode string because every mode
+  // but 'add-facility' needs to know *which* facility (and, for
+  // 'edit-location', which location) it's acting on.
+  const [activeForm, setActiveForm] = useState<
+    | { mode: 'add-facility' }
+    | { mode: 'add-location'; facility: Facility }
+    | { mode: 'edit-facility'; facility: Facility }
+    | { mode: 'edit-location'; facility: Facility; location: FacilityLocation }
+    | null
+  >(null)
   // Timestamp stamped onto the shift report the moment it's exported, not
   // just "now" recomputed on every render — a report should say when it was
   // generated, not silently drift to whatever time the browser last painted.
@@ -102,18 +116,53 @@ export default function App() {
     const created = createFacility(input, facilities)
     setFacilities((prev) => [...prev, created])
     setFacilityId(created.facilityId)
+    // Switches to the first of however many locations were submitted at
+    // once (Part 2) — the location switcher (Header) appears on its own
+    // once `created.locations.length > 1`, same as if they'd been added one
+    // at a time via "+ location".
     setLocationId(created.locations[0].locationId)
     setView('facility')
-    setFormMode(null)
+    setActiveForm(null)
   }
 
-  function handleCreateLocation(input: NewLocationInput) {
-    const created = createLocation(facility, input, facilities)
+  function handleCreateLocation(targetFacility: Facility, input: NewLocationInput) {
+    const created = createLocation(targetFacility, input, facilities)
     setFacilities((prev) =>
-      prev.map((f) => (f.facilityId === facility.facilityId ? { ...f, locations: [...f.locations, created] } : f)),
+      prev.map((f) =>
+        f.facilityId === targetFacility.facilityId ? { ...f, locations: [...f.locations, created] } : f,
+      ),
     )
     setLocationId(created.locationId)
-    setFormMode(null)
+    setActiveForm(null)
+  }
+
+  function handleUpdateLocation(targetFacility: Facility, targetLocation: FacilityLocation, input: NewLocationInput) {
+    const { location: updated, removedZoneIds } = updateLocation(targetFacility, targetLocation, input, facilities)
+    setFacilities((prev) =>
+      prev.map((f) =>
+        f.facilityId !== targetFacility.facilityId
+          ? f
+          : { ...f, locations: f.locations.map((l) => (l.locationId === targetLocation.locationId ? updated : l)) },
+      ),
+    )
+    // Drop any action-log entries tied to a zone this edit just removed —
+    // only meaningful when the edited location is the one currently on
+    // screen, since `useActionLog` is scoped to (facilityId, locationId) and
+    // never holds entries for any other location in the first place (see
+    // that hook's own doc comment).
+    if (
+      removedZoneIds.length &&
+      targetFacility.facilityId === facilityId &&
+      targetLocation.locationId === locationId
+    ) {
+      actionLog.pruneZones(new Set(removedZoneIds))
+    }
+    setActiveForm(null)
+  }
+
+  function handleRenameFacility(targetFacility: Facility, name: string) {
+    setFacilities((prev) => prev.map((f) => (f.facilityId === targetFacility.facilityId ? { ...f, name } : f)))
+    setActiveForm(null)
   }
 
   // Stamps the report with the current moment, switches the mounted print
@@ -140,7 +189,9 @@ export default function App() {
           facility={facility}
           location={location}
           onLocationChange={setLocationId}
-          onAddLocation={() => setFormMode('location')}
+          onAddLocation={() => setActiveForm({ mode: 'add-location', facility })}
+          onEditFacility={() => setActiveForm({ mode: 'edit-facility', facility })}
+          onEditLocation={() => setActiveForm({ mode: 'edit-location', facility, location })}
           facilityCount={facilities.length}
           risk={risk}
           zones={zones}
@@ -172,7 +223,8 @@ export default function App() {
             <PortfolioView
               summaries={portfolio.summaries}
               onSelectLocation={selectLocation}
-              onAddFacility={() => setFormMode('facility')}
+              onAddFacility={() => setActiveForm({ mode: 'add-facility' })}
+              onEditFacility={(f) => setActiveForm({ mode: 'edit-facility', facility: f })}
             />
           ) : view === 'trends' ? (
             <TrendAnalyticsView facility={facility} location={location} facilities={facilities} actionLog={actionLog} />
@@ -229,16 +281,37 @@ export default function App() {
           )}
         </main>
 
-        {formMode && (
+        {activeForm?.mode === 'add-facility' && (
           <FacilityFormModal
-            mode={formMode}
-            targetFacilityName={facility.name}
+            mode="add-facility"
+            onSubmit={(input) => handleCreateFacility(input as NewFacilityInput)}
+            onClose={() => setActiveForm(null)}
+          />
+        )}
+        {activeForm?.mode === 'add-location' && (
+          <FacilityFormModal
+            mode="add-location"
+            targetFacilityName={activeForm.facility.name}
+            onSubmit={(input) => handleCreateLocation(activeForm.facility, input as NewLocationInput)}
+            onClose={() => setActiveForm(null)}
+          />
+        )}
+        {activeForm?.mode === 'edit-location' && (
+          <FacilityFormModal
+            mode="edit-location"
+            targetFacilityName={activeForm.facility.name}
+            initialLocation={toLocationInput(activeForm.location)}
             onSubmit={(input) =>
-              formMode === 'facility'
-                ? handleCreateFacility(input as NewFacilityInput)
-                : handleCreateLocation(input as NewLocationInput)
+              handleUpdateLocation(activeForm.facility, activeForm.location, input as NewLocationInput)
             }
-            onClose={() => setFormMode(null)}
+            onClose={() => setActiveForm(null)}
+          />
+        )}
+        {activeForm?.mode === 'edit-facility' && (
+          <EditFacilityNameModal
+            facility={activeForm.facility}
+            onSubmit={(name) => handleRenameFacility(activeForm.facility, name)}
+            onClose={() => setActiveForm(null)}
           />
         )}
       </div>

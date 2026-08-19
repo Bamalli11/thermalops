@@ -22,6 +22,11 @@ interface HeaderProps {
   location: FacilityLocation
   onLocationChange: (locationId: string) => void
   onAddLocation: () => void
+  /** Opens the "Edit facility" (name-only) modal for the selected facility. */
+  onEditFacility: () => void
+  /** Opens the "Edit location" modal, pre-filled with the selected location's
+   *  current fields/zone counts. */
+  onEditLocation: () => void
   /** Live count, for the portfolio-mode label — not the static seed length,
    *  since facilities can be added at runtime. */
   facilityCount: number
@@ -43,6 +48,8 @@ export function Header({
   location,
   onLocationChange,
   onAddLocation,
+  onEditFacility,
+  onEditLocation,
   facilityCount,
   risk,
   zones,
@@ -111,6 +118,15 @@ export function Header({
             <>
               <div className="flex items-center gap-2">
                 <div className="text-[13px] text-ink">{facility.name}</div>
+                <button
+                  type="button"
+                  onClick={onEditFacility}
+                  title="Edit facility name"
+                  aria-label="Edit facility name"
+                  className="text-[10px] text-ink-muted transition-colors hover:text-ink-2"
+                >
+                  ✎
+                </button>
 
                 {/* Location switcher — only shown once a facility actually
                     has more than one location, so the common (single-site)
@@ -139,8 +155,18 @@ export function Header({
                   + location
                 </button>
               </div>
-              <div className="tnum text-[11px] text-ink-muted">
-                {location.locality} · {location.lat.toFixed(5)}, {location.lon.toFixed(5)}
+              <div className="flex items-center gap-1.5">
+                <div className="tnum text-[11px] text-ink-muted">
+                  {location.locality} · {location.lat.toFixed(5)}, {location.lon.toFixed(5)}
+                </div>
+                <button
+                  type="button"
+                  onClick={onEditLocation}
+                  title="Edit this location"
+                  className="text-[10px] text-ink-muted transition-colors hover:text-ink-2"
+                >
+                  edit
+                </button>
               </div>
             </>
           ) : (

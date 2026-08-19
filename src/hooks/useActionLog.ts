@@ -103,6 +103,15 @@ export interface ActionLog {
    *  call site: a fresh action after resolution should win over this. */
   isQuietlyResolved: (zoneId: string) => boolean
   /**
+   * Drops every entry logged against any of `zoneIds`, plus their resolution/
+   * incident bookkeeping — used when an "Edit location" zone-count decrease
+   * (see `temperatureApi.ts`'s `updateLocation`) removes a zone out from
+   * under this log. Session-only state either way, so this is a plain filter,
+   * not a soft-delete: there's no audit trail to preserve here that a page
+   * reload wouldn't already discard.
+   */
+  pruneZones: (zoneIds: Set<string>) => void
+  /**
    * Single source of truth for closing out a zone's active action: logs a
    * `resolved` entry with `note`, and re-arms the acknowledge/dispatch/
    * defer_maintenance buttons (they can log fresh entries again — a new
@@ -225,6 +234,20 @@ export function useActionLog(facilityId: string, locationId: string): ActionLog 
     [lastResolvedEntry],
   )
 
+  const pruneZones = useCallback((zoneIds: Set<string>) => {
+    if (zoneIds.size === 0) return
+    logRef.current = logRef.current.filter((e) => !zoneIds.has(e.zoneId))
+    setLog(logRef.current)
+    const nextResolved = new Map(resolvedAtRef.current)
+    const nextIncidents = new Map(openIncidentRef.current)
+    for (const id of zoneIds) {
+      nextResolved.delete(id)
+      nextIncidents.delete(id)
+    }
+    resolvedAtRef.current = nextResolved
+    openIncidentRef.current = nextIncidents
+  }, [])
+
   const resolveZone = useCallback(
     (zoneId: string, zoneName: string, note: string, actor = 'Site Supervisor'): ActionLogEntry => {
       const entry = addAction({ zoneId, zoneName, type: 'resolved', actor, note })
@@ -248,6 +271,7 @@ export function useActionLog(facilityId: string, locationId: string): ActionLog 
     lastActiveAction,
     lastResolvedEntry,
     isQuietlyResolved,
+    pruneZones,
     resolveZone,
   }
 }

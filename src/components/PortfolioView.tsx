@@ -1,4 +1,5 @@
 import { useMemo } from 'react'
+import type { Facility } from '../services/temperatureApi'
 import { worstLocation, type FacilitySummary } from '../hooks/usePortfolioTelemetry'
 import { FACILITY_LABEL, SEVERITY_RANK, worstSeverity } from '../lib/riskScoring'
 import { computeFacilityResilienceScore, computePortfolioResilienceScore } from '../lib/resilienceScore'
@@ -14,6 +15,8 @@ interface PortfolioViewProps {
   onSelectLocation: (facilityId: string, locationId: string) => void
   /** Opens the "Add Facility" form. */
   onAddFacility: () => void
+  /** Opens the "Edit facility" (name-only) form for one row's facility. */
+  onEditFacility: (facility: Facility) => void
 }
 
 /**
@@ -24,7 +27,7 @@ interface PortfolioViewProps {
  * location: a facility with more than one site shows its worst location's
  * severity and a location count, not a row per site.
  */
-export function PortfolioView({ summaries, onSelectLocation, onAddFacility }: PortfolioViewProps) {
+export function PortfolioView({ summaries, onSelectLocation, onAddFacility, onEditFacility }: PortfolioViewProps) {
   const allLoaded = summaries.every((s) => s.risk !== null)
 
   const portfolioSeverity = worstSeverity(summaries.map((s) => s.risk?.severity ?? 'good'))
@@ -137,7 +140,18 @@ export function PortfolioView({ summaries, onSelectLocation, onAddFacility }: Po
               return (
                 <li key={s.facility.facilityId} className="flex items-start justify-between gap-3 px-4 py-3">
                   <div className="min-w-0">
-                    <div className="text-[13px] font-medium text-ink">{s.facility.name}</div>
+                    <div className="flex items-center gap-1.5">
+                      <div className="text-[13px] font-medium text-ink">{s.facility.name}</div>
+                      <button
+                        type="button"
+                        onClick={() => onEditFacility(s.facility)}
+                        title="Edit facility name"
+                        aria-label={`Edit ${s.facility.name}`}
+                        className="text-[10px] text-ink-muted transition-colors hover:text-ink-2"
+                      >
+                        ✎
+                      </button>
+                    </div>
                     <div className="text-[11px] text-ink-muted">{subtitle}</div>
                     <div className="mt-1 truncate text-[11px] text-ink-2" title={s.risk?.driver}>
                       {s.risk ? s.risk.driver : 'Acquiring telemetry…'}
