@@ -97,14 +97,16 @@ export function usePortfolioTelemetry(facilities: Facility[]): PortfolioTelemetr
   // Persists across polls (and across `facilities` changing) — keyed by zone
   // id, which is unique portfolio-wide, so it never needs resetting.
   const prevSeverity = useRef<Map<string, Severity>>(new Map())
-  // Guards against overlapping poll cycles — a live-mode heatmap job can take
-  // up to ~90s to resolve (see `LIVE_POLL_MAX_ATTEMPTS` in temperatureApi.ts),
-  // and this hook polls *every* facility/location in parallel on every tick
-  // regardless of which view is on screen. Comfortably shorter than either
-  // mode's `REFRESH_MS` (30min live, 5s mock) in practice, but without this
-  // guard a slow tick would still pile more concurrent heatmap submissions on
-  // top of whichever are already in flight — multiplying real API calls (and
-  // rate-limit/credit usage) for nothing.
+  // Guards against overlapping poll cycles — a live-mode heatmap job can now
+  // take several minutes to resolve (see `LIVE_POLL_MAX_ATTEMPTS` in
+  // temperatureApi.ts — real completion times have grown well past the
+  // ~90s this comment used to cite), and this hook polls *every*
+  // facility/location in parallel on every tick regardless of which view is
+  // on screen. Still comfortably shorter than either mode's `REFRESH_MS`
+  // (30min live, 5s mock) in practice, but without this guard a slow tick
+  // would still pile more concurrent heatmap submissions on top of whichever
+  // are already in flight — multiplying real API calls (and rate-limit/
+  // credit usage) for nothing.
   const inFlight = useRef(false)
 
   useEffect(() => {

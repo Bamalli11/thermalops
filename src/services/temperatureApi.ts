@@ -1164,20 +1164,71 @@ function delay(ms: number): Promise<void> {
 }
 
 /**
- * Poll budget defaults: how many attempts, how far apart, before a caller
- * gives up and throws "did not complete in time". Mock jobs resolve in
- * comfortably under a second, so the short mock budget is generous there.
- * Real jobs are a different story — confirmed live (2026-08-18), a real
- * heatmap job took a full 60s to reach a terminal status. Using the mock
- * budget for both meant a live request gave up (~3s) nearly a minute before
- * a real job would actually have finished — indistinguishable from a hung
- * request from the UI's point of view. Live mode gets a much longer budget;
- * mock mode's is untouched.
+ * Poll budget: how many status-check attempts before a caller gives up and
+ * throws/returns "did not complete in time". Mock jobs resolve in
+ * comfortably under a second, so the short flat mock budget is generous
+ * there (see `pollDelayMs` — mock mode never backs off, there's nothing for
+ * backoff to achieve against an already-near-instant local job).
+ *
+ * Real jobs are a different story, and have gotten dramatically slower.
+ * Originally confirmed live (2026-08-18) at a 60s completion time, which is
+ * what the old flat `LIVE_POLL_INTERVAL_MS`-at-2s / 45-attempt (~90s) budget
+ * was sized against. Re-measured live (2026-08-24) after this budget started
+ * causing routine "did not complete in time" failures: three consecutive real
+ * heatmap jobs against Ocotillo's AOI took 554.5s, 451.2s, and 412.6s to
+ * reach `Completed` (mean ~473s, worst 554.5s) — 7-9x the original 60s
+ * reference. That much run-to-run variance (worst run ~34% above the best)
+ * means a budget with only a little headroom above one observed run would
+ * still fail routinely against a slightly slower one. `pollDelayMs` and
+ * `LIVE_POLL_MAX_ATTEMPTS` below are sized against this new data, not the
+ * stale 60s figure.
  */
 const MOCK_POLL_MAX_ATTEMPTS = 12
 const MOCK_POLL_INTERVAL_MS = 250
-const LIVE_POLL_MAX_ATTEMPTS = 45
-const LIVE_POLL_INTERVAL_MS = 2000
+
+/**
+ * Live-mode poll cadence — exponential backoff, not a constant interval, per
+ * the FortyGuard handbook's own guidance ("poll politely: back off between
+ * status checks, e.g. 3s → 6s → 12s") rather than hammering `GET /status`
+ * every 2s for minutes on end. Doubles from `LIVE_POLL_START_INTERVAL_MS` on
+ * each successive attempt, capped at `LIVE_POLL_MAX_INTERVAL_MS` so a job
+ * that's taking a while doesn't leave the client waiting an absurdly long
+ * single stretch between checks.
+ *
+ * `LIVE_POLL_MAX_ATTEMPTS` (50) at this cadence gives a *nominal* (delay-only,
+ * ignoring each request's own network/server latency) nose-to-tail budget of
+ * 3+6+12+20+20×46 ≈ 941s (~15.7 min) before giving up — ~1.7x the 554.5s
+ * worst run observed above on delay time alone, with real margin on top of
+ * that: every one of those 50 status checks has its own real network/server
+ * latency (observed several seconds per call above, not network-instant),
+ * which stretches the actual wall-clock budget well past the nominal figure.
+ *
+ * This only affects how long a single already-submitted job is patiently
+ * polled — not how often a job gets *submitted* in the first place (that's
+ * `REFRESH_MS` in `useFacilityTelemetry.ts`/`usePortfolioTelemetry.ts`, a
+ * separate, already-fixed concern). A `GET /status/{id}` status check is
+ * priced like every other async-job API's status endpoint conventionally is
+ * — free relative to the *submit* call that actually kicks off processing,
+ * which is the entire reason a submit-then-poll pattern exists instead of
+ * every client just re-submitting until it gets an answer. Not independently
+ * confirmed against a FortyGuard pricing page (no such endpoint exists to
+ * check), so this is a reasoned judgment call, not a confirmed fact — flagged
+ * here rather than asserted silently, the same way every other unconfirmed
+ * live-API assumption in this file is.
+ */
+const LIVE_POLL_START_INTERVAL_MS = 3000
+const LIVE_POLL_MAX_INTERVAL_MS = 20000
+const LIVE_POLL_MAX_ATTEMPTS = 50
+
+/** Delay before the *next* poll attempt, given how many have already
+ *  happened (0-indexed). Shared by every submit-then-poll loop in this file
+ *  (`fetchZoneSnapshot`'s heatmap loop, `fetchEnvParams`,
+ *  `fetchSatelliteSegmentation`) so the backoff math lives in exactly one
+ *  place. */
+function pollDelayMs(attempt: number): number {
+  if (!USE_LIVE_API) return MOCK_POLL_INTERVAL_MS
+  return Math.min(LIVE_POLL_START_INTERVAL_MS * 2 ** attempt, LIVE_POLL_MAX_INTERVAL_MS)
+}
 
 // ─── Live API: wire shapes & helpers ────────────────────────────────────────
 //
@@ -1709,10 +1760,7 @@ export async function fetchEnvParams(
   lon: number,
   temperature: number,
   dateTime: Date,
-  {
-    maxAttempts = USE_LIVE_API ? LIVE_POLL_MAX_ATTEMPTS : MOCK_POLL_MAX_ATTEMPTS,
-    intervalMs = USE_LIVE_API ? LIVE_POLL_INTERVAL_MS : MOCK_POLL_INTERVAL_MS,
-  } = {},
+  { maxAttempts = USE_LIVE_API ? LIVE_POLL_MAX_ATTEMPTS : MOCK_POLL_MAX_ATTEMPTS }: { maxAttempts?: number } = {},
 ): Promise<EnvParams | undefined> {
   if (!USE_LIVE_API) return undefined
 
@@ -1758,7 +1806,7 @@ export async function fetchEnvParams(
           solarIrradiance: params.solar_irradiance,
         }
       }
-      await delay(intervalMs)
+      await delay(pollDelayMs(attempt))
     }
     return undefined
   } catch {
@@ -1779,10 +1827,7 @@ export async function fetchZoneSnapshot(
   locationId: string = FACILITIES[0].locations[0].locationId,
   dateTime: Date = new Date(),
   granularity: Granularity = 'hourly',
-  {
-    maxAttempts = USE_LIVE_API ? LIVE_POLL_MAX_ATTEMPTS : MOCK_POLL_MAX_ATTEMPTS,
-    intervalMs = USE_LIVE_API ? LIVE_POLL_INTERVAL_MS : MOCK_POLL_INTERVAL_MS,
-  } = {},
+  { maxAttempts = USE_LIVE_API ? LIVE_POLL_MAX_ATTEMPTS : MOCK_POLL_MAX_ATTEMPTS }: { maxAttempts?: number } = {},
 ): Promise<Zone[]> {
   const location = getFacilityLocation(facilityId, locationId)
   const { activity_id } = await submitHeatmapRequest(location.aoi, dateTime, granularity, facilityId, locationId)
@@ -1825,7 +1870,7 @@ export async function fetchZoneSnapshot(
     if (result.status === 'failed') {
       throw new Error(`Heatmap job ${activity_id} failed`)
     }
-    await delay(intervalMs)
+    await delay(pollDelayMs(attempt))
   }
 
   throw new Error(`Heatmap job ${activity_id} did not complete in time`)
@@ -2118,7 +2163,7 @@ export async function fetchSatelliteSegmentation(
         }
         return { status: 'ok', result: bucketSegments(segments) }
       }
-      await delay(LIVE_POLL_INTERVAL_MS)
+      await delay(pollDelayMs(attempt))
     }
 
     return { status: 'error', message: 'Satellite segmentation job did not complete in time.' }

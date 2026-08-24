@@ -147,12 +147,13 @@ export function useFacilityTelemetry(facilityId: string, locationId: string): Te
   // facility/location) overwriting a newer one.
   const requestSeq = useRef(0)
   const mounted = useRef(true)
-  // Guards against overlapping poll cycles — a live-mode heatmap job can take
-  // up to ~90s to resolve (see the poll-budget comment on `LIVE_POLL_MAX_
-  // ATTEMPTS` in temperatureApi.ts). Comfortably shorter than either mode's
-  // `REFRESH_MS` (30min live, 5s mock) in practice, but this guard costs
-  // nothing to keep regardless of cadence. Without it, every tick would fire
-  // a brand-new heatmap submission on
+  // Guards against overlapping poll cycles — a live-mode heatmap job can now
+  // take several minutes to resolve (see the poll-budget comment on
+  // `LIVE_POLL_MAX_ATTEMPTS` in temperatureApi.ts — real completion times
+  // have grown well past the ~90s this comment used to cite), still
+  // comfortably shorter than either mode's `REFRESH_MS` (30min live, 5s
+  // mock) in practice, but this guard costs nothing to keep regardless of
+  // cadence. Without it, every tick would fire a brand-new heatmap submission on
   // top of whichever ones are already in flight, multiplying real API calls
   // (and rate-limit/credit usage) many times over for nothing — only the
   // newest call's result is ever kept anyway (see `requestSeq` above), so
@@ -297,8 +298,9 @@ export function useFacilityTelemetry(facilityId: string, locationId: string): Te
     setCriticalAlerts([])
     prevSeverity.current = new Map()
     prevHeatRiskTier.current = new Map()
-    // A still-resolving previous location's request (live mode can take up
-    // to ~90s) must never block this new location's first load.
+    // A still-resolving previous location's request (live mode can now take
+    // several minutes — see `LIVE_POLL_MAX_ATTEMPTS` in temperatureApi.ts)
+    // must never block this new location's first load.
     inFlight.current = false
     void load()
     const id = setInterval(() => void load(), REFRESH_MS)
