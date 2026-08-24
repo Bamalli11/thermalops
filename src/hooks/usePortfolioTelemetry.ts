@@ -1,9 +1,28 @@
 import { useEffect, useRef, useState } from 'react'
-import { fetchZoneSnapshot, type Facility, type FacilityLocation, type Zone } from '../services/temperatureApi'
+import {
+  fetchZoneSnapshot,
+  USE_LIVE_API,
+  type Facility,
+  type FacilityLocation,
+  type Zone,
+} from '../services/temperatureApi'
 import { rollUpFacilityRisk, SEVERITY_RANK, worstSeverity, zoneSeverity, type FacilityRisk, type Severity } from '../lib/riskScoring'
 import { isZoneQuietlyResolved, markZoneEscalated } from '../lib/resolutionRegistry'
 
-const REFRESH_MS = 5000
+/**
+ * Poll cadence — same reduced live-mode interval `useFacilityTelemetry` uses,
+ * for the same confirmed reason (see that hook's own doc comment):
+ * FortyGuard's real heatmap data snaps to the hour and carries a ~4-day
+ * capture-to-tile latency, so polling faster than that buys no freshness at
+ * all, only burned credits. This hook is the highest-volume caller of the
+ * two — it polls *every* facility/location in the portfolio continuously,
+ * regardless of which view is on screen — so getting this cadence right here
+ * matters at least as much as in the single-facility hook. Mock mode keeps
+ * the original 5s interval unchanged.
+ */
+const LIVE_REFRESH_MS = 30 * 60 * 1000
+const MOCK_REFRESH_MS = 5000
+const REFRESH_MS = USE_LIVE_API ? LIVE_REFRESH_MS : MOCK_REFRESH_MS
 
 /** One location's own rolled-up state, within a `FacilitySummary`. */
 export interface LocationSummary {
@@ -80,12 +99,12 @@ export function usePortfolioTelemetry(facilities: Facility[]): PortfolioTelemetr
   const prevSeverity = useRef<Map<string, Severity>>(new Map())
   // Guards against overlapping poll cycles — a live-mode heatmap job can take
   // up to ~90s to resolve (see `LIVE_POLL_MAX_ATTEMPTS` in temperatureApi.ts),
-  // far longer than REFRESH_MS's 5s cadence, and this hook polls *every*
-  // facility/location in parallel on every tick regardless of which view is
-  // on screen. Without this, each tick would pile more concurrent heatmap
-  // submissions on top of whichever are already in flight — multiplying real
-  // API calls (and rate-limit/credit usage) for every second the app is left
-  // open live.
+  // and this hook polls *every* facility/location in parallel on every tick
+  // regardless of which view is on screen. Comfortably shorter than either
+  // mode's `REFRESH_MS` (30min live, 5s mock) in practice, but without this
+  // guard a slow tick would still pile more concurrent heatmap submissions on
+  // top of whichever are already in flight — multiplying real API calls (and
+  // rate-limit/credit usage) for nothing.
   const inFlight = useRef(false)
 
   useEffect(() => {

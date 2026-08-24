@@ -3,6 +3,7 @@ import {
   fetchZoneHistory,
   fetchZoneSnapshot,
   getFacilityLocation,
+  USE_LIVE_API,
   type TempSample,
   type Zone,
 } from '../services/temperatureApi'
@@ -20,7 +21,27 @@ import { computeHeatRiskScore, scoreToHeatRiskTier, type HeatRiskTier } from '..
 import { describeEvacuationInstructions } from '../lib/shiftPlanner'
 import { useActionLog, type ActionLog, type ActionType } from './useActionLog'
 
-const REFRESH_MS = 5000
+/**
+ * Poll cadence. Mock mode keeps the original 5s interval — it's free, local,
+ * and a fast tick is what makes the demo feel lively for local dev/testing.
+ *
+ * Live mode is deliberately much slower. Confirmed directly against the real
+ * API (2026-08-18, see `temperatureApi.ts`'s `LIVE_DATA_LATENCY_DAYS` /
+ * `toLiveDateTime` comments): FortyGuard's heatmap data only snaps to the
+ * hour (a non-hour-aligned request returns empty) and carries a ~4-day
+ * capture-to-tile latency. Polling every 5s in live mode was therefore
+ * re-fetching byte-identical data thousands of times over — real API credit
+ * usage confirmed this (tens of millions of credits burned since going live)
+ * with zero freshness benefit, since the underlying data literally cannot
+ * change within the polling window. 30 minutes still reads as "live" to
+ * someone checking in periodically, while cutting live call volume by
+ * roughly 360x versus the old 5s interval — comfortably on the conservative
+ * side of what the confirmed hour-snap + 4-day-latency finding would
+ * actually justify (an hour or more).
+ */
+const LIVE_REFRESH_MS = 30 * 60 * 1000
+const MOCK_REFRESH_MS = 5000
+const REFRESH_MS = USE_LIVE_API ? LIVE_REFRESH_MS : MOCK_REFRESH_MS
 const HISTORY_HOURS = 8
 
 /** Readable phrasing for the auto-resolution note ("returned to safe — 14 min
@@ -128,8 +149,10 @@ export function useFacilityTelemetry(facilityId: string, locationId: string): Te
   const mounted = useRef(true)
   // Guards against overlapping poll cycles — a live-mode heatmap job can take
   // up to ~90s to resolve (see the poll-budget comment on `LIVE_POLL_MAX_
-  // ATTEMPTS` in temperatureApi.ts), far longer than REFRESH_MS's 5s cadence.
-  // Without this, every tick would fire a brand-new heatmap submission on
+  // ATTEMPTS` in temperatureApi.ts). Comfortably shorter than either mode's
+  // `REFRESH_MS` (30min live, 5s mock) in practice, but this guard costs
+  // nothing to keep regardless of cadence. Without it, every tick would fire
+  // a brand-new heatmap submission on
   // top of whichever ones are already in flight, multiplying real API calls
   // (and rate-limit/credit usage) many times over for nothing — only the
   // newest call's result is ever kept anyway (see `requestSeq` above), so
