@@ -26,6 +26,7 @@ import { EscalationToasts } from './components/EscalationToasts'
 import { CriticalEvacuationBanner } from './components/CriticalEvacuationBanner'
 import { OfficeComfortCard } from './components/OfficeComfortCard'
 import { SustainabilityCard } from './components/SustainabilityCard'
+import { ShadeAdvisorCard } from './components/ShadeAdvisorCard'
 import { PortfolioView } from './components/PortfolioView'
 import { TrendAnalyticsView } from './components/TrendAnalyticsView'
 import { ShiftReportPrintView } from './components/ShiftReportPrintView'
@@ -265,6 +266,12 @@ export default function App() {
                   actionLog={actionLog}
                   manualInputs={manualInputs}
                 />
+                {/* Manually-triggered, live-mode-only — see ShadeAdvisorCard's
+                    own doc comment. Sits right after Worker Safety since it's
+                    the same outdoor-zone audience, offering a structural
+                    (rather than episode-by-episode) answer to the same
+                    heat-exposure problem. */}
+                <ShadeAdvisorCard risks={risk?.workers ?? []} actionLog={actionLog} />
                 {/* Understated on purpose — an additional capability, not a
                     third pillar competing with Cooling/Worker Safety above.
                     Renders nothing when this location has no office zones. */}

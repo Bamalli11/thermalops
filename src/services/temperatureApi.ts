@@ -1868,3 +1868,264 @@ export async function fetchZoneHistory(
 
   return samples
 }
+
+// ─── Satellite land-cover segmentation (Premium) ───────────────────────────
+//
+// A manually-triggered, live-mode-only feature (see `ShadeAdvisorCard`) —
+// land cover doesn't drift hour to hour the way ambient temperature does, so
+// this is never part of the continuous polling loop and never has a mock
+// equivalent (see that component's own mock-mode handling). This section is
+// the one place in the file where a real permission/plan boundary is
+// expected to actually get hit: `POST /satellite` is documented in the
+// FortyGuard handbook as Premium-only, and this account's tier hasn't been
+// confirmed independently of calling the endpoint itself — see
+// `fetchSatelliteSegmentation`'s doc comment for how that's handled.
+
+/** One point's segmentation result, bucketed from the raw `{class_name:
+ *  percent}` dict the API returns — see `bucketSegments` for the keyword
+ *  matching, and `rawSegments` for the untouched source dict. */
+export interface SatelliteSegmentationResult {
+  rawSegments: Record<string, number>
+  /** Summed coverage across every class name matching a canopy keyword
+   *  ('tree' / 'plant' / 'grass'). */
+  vegetationPct: number
+  /** Summed coverage across every class name matching a bare-ground/built
+   *  keyword ('building' / 'road' / 'route' / 'sidewalk' / 'pavement' /
+   *  'earth' / 'ground'). */
+  imperviousPct: number
+  /** Whatever's left (water, sky, unclassified, …) — kept so the three
+   *  buckets sum back to ~100% rather than silently dropping coverage. */
+  otherPct: number
+  fetchedAt: string
+}
+
+/**
+ * The three ways a `fetchSatelliteSegmentation` call can end, distinguished
+ * so a caller can render each honestly rather than collapsing "the plan
+ * doesn't include this" and "the request broke" into one generic failure
+ * state (see `ShadeAdvisorCard`'s PREMIUM-UNAVAILABLE state).
+ */
+export type SatelliteSegmentationOutcome =
+  | { status: 'ok'; result: SatelliteSegmentationResult }
+  /** The call was rejected specifically because this API key's plan doesn't
+   *  include the Premium satellite endpoint — not a bug, not a transient
+   *  failure, a plan fact. See `isPlanRestrictionStatus`/
+   *  `isPlanRestrictionMessage` for how this is distinguished from a
+   *  generic error below. */
+  | { status: 'premium_required' }
+  | { status: 'error'; message: string }
+
+/** Keyword buckets for the `{class_name: percent}` dict `result.segmentation
+ *  .segments` returns — matched by substring, case-insensitively, the same
+ *  approach the Quickstart notebook itself uses, since exact class
+ *  vocabulary varies by location/imagery provider rather than being a fixed
+ *  enum. Checked in this order (vegetation first) so a class name that could
+ *  plausibly match either list — none do among these specific keywords, but
+ *  a location-specific class name always might — resolves to vegetation. */
+const VEGETATION_KEYWORDS = ['tree', 'plant', 'grass']
+const IMPERVIOUS_KEYWORDS = ['building', 'road', 'route', 'sidewalk', 'pavement', 'earth', 'ground']
+
+function bucketSegments(segments: Record<string, number>): SatelliteSegmentationResult {
+  let vegetationPct = 0
+  let imperviousPct = 0
+  let otherPct = 0
+
+  for (const [className, pct] of Object.entries(segments)) {
+    const lower = className.toLowerCase()
+    if (VEGETATION_KEYWORDS.some((kw) => lower.includes(kw))) {
+      vegetationPct += pct
+    } else if (IMPERVIOUS_KEYWORDS.some((kw) => lower.includes(kw))) {
+      imperviousPct += pct
+    } else {
+      otherPct += pct
+    }
+  }
+
+  return {
+    rawSegments: segments,
+    vegetationPct: round1(vegetationPct),
+    imperviousPct: round1(imperviousPct),
+    otherPct: round1(otherPct),
+    fetchedAt: new Date().toISOString(),
+  }
+}
+
+/** `result` payload of a completed satellite segmentation job — confirmed
+ *  live (2026-08-24) against Ocotillo's Yard Zone 1 (`{"building": 52.83,
+ *  "sky": 6.85, "tree": 0.55, "road, route": 36.02, "sidewalk, pavement":
+ *  3.03, "others": 0.72}`, a real open-asphalt yard exactly as the seed
+ *  data's own comment describes it): `result.segmentation.segments` is a
+ *  flat `{class_name: percent_coverage}` dict, no per-tile grid the way
+ *  heatmap results carry (a satellite segmentation call is already scoped to
+ *  one point, not an AOI). The real response also carries `coordinates`,
+ *  `original_image` (a base64 PNG), `image_year`, and a few more
+ *  `segmentation` fields (`request_id`, `processing_time_seconds`, …) this
+ *  module has no use for and doesn't declare. */
+interface SatelliteResultData {
+  segmentation: {
+    segments: Record<string, number>
+  }
+}
+
+/** Spatial resolution, meters, for `POST /satellite` — the notebook's own
+ *  balance choice between coverage detail and request cost; not the same
+ *  concept as `LIVE_TILE_GRANULARITY_M` (heatmap's tile size), which stays
+ *  untouched. */
+const LIVE_SATELLITE_GRANULARITY_M = 80
+/** `filter_type: 3` for this endpoint specifically — a longer-window land-
+ *  cover read rather than `filter_type: 1`'s single-hour snapshot (see
+ *  `LiveDateTime`), matching the notebook's own recommendation: land cover
+ *  doesn't change hour-to-hour the way ambient temperature does, so a wider
+ *  averaging window is the more sensible mode here, not a stand-in for the
+ *  heatmap/env_params calls' `filter_type: 1`. */
+const LIVE_SATELLITE_FILTER_TYPE: LiveDateTime['filter_type'] = 3
+
+/**
+ * FortyGuard doesn't document a specific status code for a plan-tier
+ * rejection anywhere in the integration brief (this endpoint is Premium-only
+ * per the handbook, but nothing pins down how a non-Premium key is actually
+ * told no) — 403 Forbidden is the standard HTTP semantic for "authenticated,
+ * but not authorized for this resource," so that's what this treats as a
+ * plan restriction specifically. 401 (the key itself is invalid) is
+ * deliberately NOT included here — that's a real configuration error, not a
+ * plan limitation, and mislabeling it "Premium required" would hide an
+ * actual problem behind a reassuring message.
+ */
+function isPlanRestrictionStatus(status: number): boolean {
+  return status === 403
+}
+
+/** Backstop for an API that reports a plan rejection with an HTTP 200 and an
+ *  in-body error envelope instead of a 403 — every other live endpoint in
+ *  this file trusts the transport status alone, but this is the one call in
+ *  the app actually expected to get rejected on some accounts, so it's worth
+ *  checking the envelope's own `message` too. */
+function isPlanRestrictionMessage(message: string | undefined): boolean {
+  if (!message) return false
+  const m = message.toLowerCase()
+  return m.includes('premium') || m.includes('upgrade') || m.includes('plan') || m.includes('subscription')
+}
+
+/**
+ * Fetches satellite-derived land-cover segmentation for one point —
+ * `POST /satellite`, submit-then-poll on the same shared `GET /status/
+ * {activity_id}` endpoint every job type in this API uses (see
+ * `submitHeatmapRequest`/`fetchEnvParams` for the same pattern). Live-mode
+ * only, and manually triggered by `ShadeAdvisorCard` — never called from the
+ * continuous polling loop, since land cover doesn't need a 30-minute (let
+ * alone 5-second) refresh cadence the way ambient temperature does.
+ *
+ * Request body — confirmed live (2026-08-24) against a real 422 validation
+ * response, since the Quickstart notebook's own description (flat top-level
+ * `start_date`/`start_time`/`filter_type` fields) turned out wrong on two
+ * counts:
+ *  1. Like `/heatmap` and `/env_params`, this endpoint DOES want the date
+ *     fields nested under a `date_time` object (`toLiveDateTime`, same
+ *     `LIVE_DATA_LATENCY_DAYS` capture-latency shift every other live call
+ *     uses) — not flat.
+ *  2. A `sat` field is required and undocumented in the integration brief:
+ *     an object of its own, `{ latitude, longitude }` — confirmed by
+ *     submitting `sat: {}` and reading the resulting "Field 'sat.latitude'
+ *     is required" response. Mirrors the same point this call's top-level
+ *     `latitude`/`longitude` already carry; there's no evidence the two
+ *     pairs mean something different from each other, just that the API
+ *     wants the point stated twice.
+ * Left as a comment rather than silently "just working" because a future
+ * pass touching this endpoint should know these two are load-bearing, not
+ * incidental.
+ *
+ * Returns a `SatelliteSegmentationOutcome` rather than throwing or returning
+ * `undefined` — this is the one call in the app honestly expected to fail
+ * for a *known, non-bug* reason (the account's plan tier isn't confirmed;
+ * see this section's header comment), so callers need to tell "Premium not
+ * available" apart from "something broke" to render each state honestly
+ * (see `ShadeAdvisorCard`). A plan restriction is checked at both the submit
+ * and poll stage, and via both transport status (403) and an in-body error
+ * envelope (see `isPlanRestrictionStatus`/`isPlanRestrictionMessage`) — no
+ * retry is attempted for either failure mode, since neither a permissions
+ * response nor a hard transport error resolves by asking again immediately.
+ */
+export async function fetchSatelliteSegmentation(
+  lat: number,
+  lon: number,
+  dateTime: Date,
+): Promise<SatelliteSegmentationOutcome> {
+  if (!USE_LIVE_API) {
+    // Defensive only — `ShadeAdvisorCard` checks `USE_LIVE_API` itself and
+    // doesn't render a trigger in mock mode, so this should never actually
+    // be reached, but a stray call shouldn't silently fabricate a result.
+    return { status: 'error', message: 'Satellite segmentation is only available in live mode.' }
+  }
+
+  try {
+    const submitRes = await fetch(`${BASE_URL}/satellite`, {
+      method: 'POST',
+      headers: authHeaders(),
+      body: JSON.stringify({
+        latitude: lat,
+        longitude: lon,
+        date_time: toLiveDateTime(dateTime, LIVE_SATELLITE_FILTER_TYPE),
+        granularity: LIVE_SATELLITE_GRANULARITY_M,
+        sat: { latitude: lat, longitude: lon },
+      }),
+    })
+
+    if (isPlanRestrictionStatus(submitRes.status)) return { status: 'premium_required' }
+    if (!submitRes.ok) {
+      return { status: 'error', message: `Satellite submit failed: ${submitRes.status} ${submitRes.statusText}` }
+    }
+
+    const submitEnvelope = (await submitRes.json()) as LiveApiEnvelope<{ activity_id?: string }>
+    if (submitEnvelope.error && isPlanRestrictionMessage(submitEnvelope.message)) {
+      return { status: 'premium_required' }
+    }
+    const activityId = submitEnvelope.data?.activity_id
+    if (!activityId) {
+      return {
+        status: 'error',
+        message: `Satellite submit succeeded but no activity_id in response — got: ${JSON.stringify(submitEnvelope)}`,
+      }
+    }
+
+    for (let attempt = 0; attempt < LIVE_POLL_MAX_ATTEMPTS; attempt += 1) {
+      const pollRes = await fetch(`${BASE_URL}/status/${activityId}`, { method: 'GET', headers: authHeaders() })
+      if (isPlanRestrictionStatus(pollRes.status)) return { status: 'premium_required' }
+      if (!pollRes.ok) {
+        return { status: 'error', message: `Satellite poll failed: ${pollRes.status} ${pollRes.statusText}` }
+      }
+
+      const envelope = (await pollRes.json()) as LiveApiEnvelope<{
+        activity_id?: string
+        status?: string
+        result?: SatelliteResultData
+      }>
+      if (envelope.error && isPlanRestrictionMessage(envelope.message)) return { status: 'premium_required' }
+      const status = envelope.data?.status
+      if (!status) {
+        return {
+          status: 'error',
+          message: `Satellite poll succeeded but no status in response — got: ${JSON.stringify(envelope)}`,
+        }
+      }
+
+      if (isLiveTerminalFailure(status)) {
+        return { status: 'error', message: `Satellite segmentation job failed (status: ${status}).` }
+      }
+      if (isLiveTerminalSuccess(status)) {
+        const segments = envelope.data.result?.segmentation?.segments
+        if (!segments) {
+          return { status: 'error', message: 'Satellite job succeeded but no segmentation.segments in response.' }
+        }
+        return { status: 'ok', result: bucketSegments(segments) }
+      }
+      await delay(LIVE_POLL_INTERVAL_MS)
+    }
+
+    return { status: 'error', message: 'Satellite segmentation job did not complete in time.' }
+  } catch (err) {
+    return {
+      status: 'error',
+      message: err instanceof Error ? err.message : 'Satellite segmentation request failed.',
+    }
+  }
+}
